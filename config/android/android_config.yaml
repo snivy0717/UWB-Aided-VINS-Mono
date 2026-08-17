@@ -4,6 +4,9 @@
 imu_topic: "/imu0"
 image_topic: "/cam0/image_raw"
 output_path: "/media/pc/snivy/data/output/2026_07_24_16_38_14_restore_test/"
+use_uwb: 1
+uwb_topic: "/uwb/range"
+uwb_buffer_capacity: 600
 
 #camera calibration 
 model_type: PINHOLE

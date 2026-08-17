@@ -1,4 +1,6 @@
 #include <stdio.h>
+#include <cstdint>
+#include <deque>
 #include <queue>
 #include <map>
 #include <thread>
@@ -7,6 +9,7 @@
 #include <ros/ros.h>
 #include <cv_bridge/cv_bridge.h>
 #include <opencv2/opencv.hpp>
+#include <vins_estimator/UWBRange.h>
 
 #include "estimator.h"
 #include "parameters.h"
@@ -20,12 +23,15 @@ double current_time = -1;
 queue<sensor_msgs::ImuConstPtr> imu_buf;
 queue<sensor_msgs::PointCloudConstPtr> feature_buf;
 queue<sensor_msgs::PointCloudConstPtr> relo_buf;
+std::deque<vins_estimator::UWBRangeConstPtr> uwb_buf;
 int sum_of_wait = 0;
 
 std::mutex m_buf;
 std::mutex m_state;
 std::mutex i_buf;
 std::mutex m_estimator;
+std::mutex m_uwb_buf;
+uint64_t uwb_buffer_eviction_count = 0;
 
 double latest_time;
 Eigen::Vector3d tmp_P;
@@ -176,6 +182,37 @@ void feature_callback(const sensor_msgs::PointCloudConstPtr &feature_msg)
     con.notify_one();
 }
 
+void uwb_callback(const vins_estimator::UWBRangeConstPtr &uwb_msg)
+{
+    if (!uwb_msg)
+        return;
+
+    std::lock_guard<std::mutex> lock(m_uwb_buf);
+    if (uwb_buf.size() >= static_cast<size_t>(UWB_BUFFER_CAPACITY))
+    {
+        uwb_buf.pop_front();
+        uwb_buffer_eviction_count++;
+        ROS_WARN_THROTTLE(5.0, "UWB buffer full: dropped %llu oldest messages (capacity: %d)",
+                          static_cast<unsigned long long>(uwb_buffer_eviction_count), UWB_BUFFER_CAPACITY);
+    }
+    uwb_buf.push_back(uwb_msg);
+}
+
+void clearUwbBuffer()
+{
+    std::lock_guard<std::mutex> lock(m_uwb_buf);
+    uwb_buf.clear();
+    uwb_buffer_eviction_count = 0;
+}
+
+std::deque<vins_estimator::UWBRangeConstPtr> takeUwbMeasurements()
+{
+    std::deque<vins_estimator::UWBRangeConstPtr> measurements;
+    std::lock_guard<std::mutex> lock(m_uwb_buf);
+    measurements.swap(uwb_buf);
+    return measurements;
+}
+
 void restart_callback(const std_msgs::BoolConstPtr &restart_msg)
 {
     if (restart_msg->data == true)
@@ -187,6 +224,7 @@ void restart_callback(const std_msgs::BoolConstPtr &restart_msg)
         while(!imu_buf.empty())
             imu_buf.pop();
         m_buf.unlock();
+        clearUwbBuffer();
         m_estimator.lock();
         estimator.clearState();
         estimator.setParameter();
@@ -356,6 +394,12 @@ int main(int argc, char **argv)
     ros::Subscriber sub_image = n.subscribe("/feature_tracker/feature", 2000, feature_callback);
     ros::Subscriber sub_restart = n.subscribe("/feature_tracker/restart", 2000, restart_callback);
     ros::Subscriber sub_relo_points = n.subscribe("/pose_graph/match_points", 2000, relocalization_callback);
+    ros::Subscriber sub_uwb;
+    if (USE_UWB != 0)
+    {
+        sub_uwb = n.subscribe(UWB_TOPIC, static_cast<uint32_t>(UWB_BUFFER_CAPACITY), uwb_callback);
+        ROS_INFO("Subscribing to UWB topic '%s' with buffer capacity %d", UWB_TOPIC.c_str(), UWB_BUFFER_CAPACITY);
+    }
 
     std::thread measurement_process{process};
     ros::spin();

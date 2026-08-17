@@ -20,6 +20,9 @@ int ROLLING_SHUTTER;
 std::string EX_CALIB_RESULT_PATH;
 std::string VINS_RESULT_PATH;
 std::string IMU_TOPIC;
+int USE_UWB = 0;
+std::string UWB_TOPIC = "";
+int UWB_BUFFER_CAPACITY = 0;
 double ROW, COL;
 double TD, TR;
 
@@ -50,6 +53,57 @@ void readParameters(ros::NodeHandle &n)
     }
 
     fsSettings["imu_topic"] >> IMU_TOPIC;
+
+    USE_UWB = 0;
+    UWB_TOPIC = "";
+    UWB_BUFFER_CAPACITY = 0;
+    cv::FileNode use_uwb_node = fsSettings["use_uwb"];
+    if (!use_uwb_node.empty())
+        USE_UWB = (int)use_uwb_node;
+
+    if (USE_UWB != 0)
+    {
+        bool valid_uwb_config = true;
+        cv::FileNode uwb_topic_node = fsSettings["uwb_topic"];
+        if (uwb_topic_node.empty())
+        {
+            ROS_ERROR("UWB is enabled, but 'uwb_topic' is missing");
+            valid_uwb_config = false;
+        }
+        else
+        {
+            uwb_topic_node >> UWB_TOPIC;
+            if (UWB_TOPIC.empty())
+            {
+                ROS_ERROR("UWB is enabled, but 'uwb_topic' is empty");
+                valid_uwb_config = false;
+            }
+        }
+
+        cv::FileNode uwb_capacity_node = fsSettings["uwb_buffer_capacity"];
+        if (uwb_capacity_node.empty())
+        {
+            ROS_ERROR("UWB is enabled, but 'uwb_buffer_capacity' is missing");
+            valid_uwb_config = false;
+        }
+        else if (!uwb_capacity_node.isInt())
+        {
+            ROS_ERROR("UWB is enabled, but 'uwb_buffer_capacity' must be an integer");
+            valid_uwb_config = false;
+        }
+        else
+        {
+            UWB_BUFFER_CAPACITY = (int)uwb_capacity_node;
+            if (UWB_BUFFER_CAPACITY <= 0)
+            {
+                ROS_ERROR("UWB is enabled, but 'uwb_buffer_capacity' must be a positive integer");
+                valid_uwb_config = false;
+            }
+        }
+
+        if (!valid_uwb_config)
+            USE_UWB = 0;
+    }
 
     SOLVER_TIME = fsSettings["max_solver_time"];
     NUM_ITERATIONS = fsSettings["max_num_iterations"];
