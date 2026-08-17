@@ -14,6 +14,7 @@ find_package(catkin REQUIRED COMPONENTS
     tf
     cv_bridge
     visualization_msgs
+    message_generation
     )
 
 find_package(OpenCV 4 REQUIRED)
@@ -31,7 +32,19 @@ include_directories(
   ${EIGEN3_INCLUDE_DIR}
 )
 
-catkin_package()
+add_message_files(
+    FILES
+    UWBRange.msg
+)
+
+generate_messages(
+    DEPENDENCIES
+    std_msgs
+)
+
+catkin_package(
+    CATKIN_DEPENDS message_runtime std_msgs
+)
 
 add_executable(vins_estimator
     src/estimator_node.cpp
@@ -51,6 +64,7 @@ add_executable(vins_estimator
     src/initial/initial_ex_rotation.cpp
     )
 
+add_dependencies(vins_estimator ${${PROJECT_NAME}_EXPORTED_TARGETS} ${catkin_EXPORTED_TARGETS})
 
 target_link_libraries(vins_estimator ${catkin_LIBRARIES} ${OpenCV_LIBS} ${CERES_LIBRARIES}) 
 
