@@ -3,6 +3,7 @@
 #include <deque>
 #include <queue>
 #include <map>
+#include <set>
 #include <thread>
 #include <mutex>
 #include <condition_variable>
@@ -31,7 +32,23 @@ std::mutex m_state;
 std::mutex i_buf;
 std::mutex m_estimator;
 std::mutex m_uwb_buf;
+std::mutex m_uwb_history;
+std::mutex m_uwb_stats;
 uint64_t uwb_buffer_eviction_count = 0;
+constexpr size_t UWB_RESPONDER_HISTORY_LIMIT = 4;
+std::map<uint32_t, std::deque<vins_estimator::UWBRangeConstPtr>> uwb_recent_history;
+
+uint64_t uwb_callback_received_count = 0;
+uint64_t uwb_consumer_consumed_count = 0;
+std::map<uint32_t, uint64_t> uwb_responder_received_counts;
+std::map<uint8_t, uint64_t> uwb_range_status_counts;
+uint64_t uwb_global_stamp_out_of_order_count = 0;
+uint64_t uwb_global_stamp_duplicate_count = 0;
+std::map<uint32_t, uint64_t> uwb_responder_stamp_out_of_order_counts;
+std::map<uint32_t, uint64_t> uwb_responder_stamp_duplicate_counts;
+bool uwb_has_last_header_stamp = false;
+ros::Time uwb_last_header_stamp;
+std::map<uint32_t, ros::Time> uwb_last_header_stamp_by_responder;
 
 double latest_time;
 Eigen::Vector3d tmp_P;
@@ -182,20 +199,52 @@ void feature_callback(const sensor_msgs::PointCloudConstPtr &feature_msg)
     con.notify_one();
 }
 
+void updateUwbReceiveStatistics(const vins_estimator::UWBRangeConstPtr &uwb_msg)
+{
+    std::lock_guard<std::mutex> lock(m_uwb_stats);
+    uwb_callback_received_count++;
+    uwb_responder_received_counts[uwb_msg->responder_id]++;
+    uwb_range_status_counts[uwb_msg->range_status]++;
+
+    const ros::Time &stamp = uwb_msg->header.stamp;
+    if (uwb_has_last_header_stamp)
+    {
+        if (stamp < uwb_last_header_stamp)
+            uwb_global_stamp_out_of_order_count++;
+        else if (stamp == uwb_last_header_stamp)
+            uwb_global_stamp_duplicate_count++;
+    }
+    uwb_last_header_stamp = stamp;
+    uwb_has_last_header_stamp = true;
+
+    auto responder_last_stamp = uwb_last_header_stamp_by_responder.find(uwb_msg->responder_id);
+    if (responder_last_stamp != uwb_last_header_stamp_by_responder.end())
+    {
+        if (stamp < responder_last_stamp->second)
+            uwb_responder_stamp_out_of_order_counts[uwb_msg->responder_id]++;
+        else if (stamp == responder_last_stamp->second)
+            uwb_responder_stamp_duplicate_counts[uwb_msg->responder_id]++;
+    }
+    uwb_last_header_stamp_by_responder[uwb_msg->responder_id] = stamp;
+}
+
 void uwb_callback(const vins_estimator::UWBRangeConstPtr &uwb_msg)
 {
     if (!uwb_msg)
         return;
 
-    std::lock_guard<std::mutex> lock(m_uwb_buf);
-    if (uwb_buf.size() >= static_cast<size_t>(UWB_BUFFER_CAPACITY))
     {
-        uwb_buf.pop_front();
-        uwb_buffer_eviction_count++;
-        ROS_WARN_THROTTLE(5.0, "UWB buffer full: dropped %llu oldest messages (capacity: %d)",
-                          static_cast<unsigned long long>(uwb_buffer_eviction_count), UWB_BUFFER_CAPACITY);
+        std::lock_guard<std::mutex> lock(m_uwb_buf);
+        if (uwb_buf.size() >= static_cast<size_t>(UWB_BUFFER_CAPACITY))
+        {
+            uwb_buf.pop_front();
+            uwb_buffer_eviction_count++;
+            ROS_WARN_THROTTLE(5.0, "UWB buffer full: dropped %llu oldest messages (capacity: %d)",
+                              static_cast<unsigned long long>(uwb_buffer_eviction_count), UWB_BUFFER_CAPACITY);
+        }
+        uwb_buf.push_back(uwb_msg);
     }
-    uwb_buf.push_back(uwb_msg);
+    updateUwbReceiveStatistics(uwb_msg);
 }
 
 void clearUwbBuffer()
@@ -205,12 +254,165 @@ void clearUwbBuffer()
     uwb_buffer_eviction_count = 0;
 }
 
+void clearUwbHistory()
+{
+    std::lock_guard<std::mutex> lock(m_uwb_history);
+    uwb_recent_history.clear();
+}
+
+void clearUwbStatistics()
+{
+    std::lock_guard<std::mutex> lock(m_uwb_stats);
+    uwb_callback_received_count = 0;
+    uwb_consumer_consumed_count = 0;
+    uwb_responder_received_counts.clear();
+    uwb_range_status_counts.clear();
+    uwb_global_stamp_out_of_order_count = 0;
+    uwb_global_stamp_duplicate_count = 0;
+    uwb_responder_stamp_out_of_order_counts.clear();
+    uwb_responder_stamp_duplicate_counts.clear();
+    uwb_has_last_header_stamp = false;
+    uwb_last_header_stamp = ros::Time();
+    uwb_last_header_stamp_by_responder.clear();
+}
+
 std::deque<vins_estimator::UWBRangeConstPtr> takeUwbMeasurements()
 {
     std::deque<vins_estimator::UWBRangeConstPtr> measurements;
     std::lock_guard<std::mutex> lock(m_uwb_buf);
     measurements.swap(uwb_buf);
     return measurements;
+}
+
+size_t consumeUwbMeasurements()
+{
+    std::deque<vins_estimator::UWBRangeConstPtr> measurements = takeUwbMeasurements();
+    if (measurements.empty())
+        return 0;
+
+    {
+        std::lock_guard<std::mutex> lock(m_uwb_history);
+        for (const auto &measurement : measurements)
+        {
+            auto &history = uwb_recent_history[measurement->responder_id];
+            history.push_back(measurement);
+            if (history.size() > UWB_RESPONDER_HISTORY_LIMIT)
+                history.pop_front();
+        }
+    }
+
+    {
+        std::lock_guard<std::mutex> lock(m_uwb_stats);
+        uwb_consumer_consumed_count += measurements.size();
+    }
+    return measurements.size();
+}
+
+void uwb_consumer_timer_callback(const ros::WallTimerEvent &)
+{
+    if (consumeUwbMeasurements() == 0)
+        return;
+
+    uint64_t received_count;
+    uint64_t consumed_count;
+    {
+        std::lock_guard<std::mutex> lock(m_uwb_stats);
+        received_count = uwb_callback_received_count;
+        consumed_count = uwb_consumer_consumed_count;
+    }
+
+    size_t raw_buffer_size;
+    uint64_t raw_eviction_count;
+    {
+        std::lock_guard<std::mutex> lock(m_uwb_buf);
+        raw_buffer_size = uwb_buf.size();
+        raw_eviction_count = uwb_buffer_eviction_count;
+    }
+
+    size_t responder_history_count;
+    {
+        std::lock_guard<std::mutex> lock(m_uwb_history);
+        responder_history_count = uwb_recent_history.size();
+    }
+
+    ROS_INFO_THROTTLE(5.0,
+                      "UWB statistics: received=%llu consumed=%llu raw_buffer=%zu raw_evictions=%llu responder_histories=%zu",
+                      static_cast<unsigned long long>(received_count),
+                      static_cast<unsigned long long>(consumed_count),
+                      raw_buffer_size,
+                      static_cast<unsigned long long>(raw_eviction_count),
+                      responder_history_count);
+}
+
+void logFinalUwbStatistics()
+{
+    uint64_t received_count;
+    uint64_t consumed_count;
+    uint64_t global_out_of_order_count;
+    uint64_t global_duplicate_count;
+    std::map<uint32_t, uint64_t> responder_received_counts;
+    std::map<uint8_t, uint64_t> range_status_counts;
+    std::map<uint32_t, uint64_t> responder_out_of_order_counts;
+    std::map<uint32_t, uint64_t> responder_duplicate_counts;
+    {
+        std::lock_guard<std::mutex> lock(m_uwb_stats);
+        received_count = uwb_callback_received_count;
+        consumed_count = uwb_consumer_consumed_count;
+        global_out_of_order_count = uwb_global_stamp_out_of_order_count;
+        global_duplicate_count = uwb_global_stamp_duplicate_count;
+        responder_received_counts = uwb_responder_received_counts;
+        range_status_counts = uwb_range_status_counts;
+        responder_out_of_order_counts = uwb_responder_stamp_out_of_order_counts;
+        responder_duplicate_counts = uwb_responder_stamp_duplicate_counts;
+    }
+
+    size_t raw_buffer_size;
+    uint64_t raw_eviction_count;
+    {
+        std::lock_guard<std::mutex> lock(m_uwb_buf);
+        raw_buffer_size = uwb_buf.size();
+        raw_eviction_count = uwb_buffer_eviction_count;
+    }
+
+    std::map<uint32_t, size_t> responder_history_lengths;
+    {
+        std::lock_guard<std::mutex> lock(m_uwb_history);
+        for (const auto &history : uwb_recent_history)
+            responder_history_lengths[history.first] = history.second.size();
+    }
+
+    printf("Final UWB statistics: received=%llu consumed=%llu raw_buffer=%zu raw_evictions=%llu responder_histories=%zu global_out_of_order=%llu global_duplicates=%llu\n",
+           static_cast<unsigned long long>(received_count),
+           static_cast<unsigned long long>(consumed_count),
+           raw_buffer_size,
+           static_cast<unsigned long long>(raw_eviction_count),
+           responder_history_lengths.size(),
+           static_cast<unsigned long long>(global_out_of_order_count),
+           static_cast<unsigned long long>(global_duplicate_count));
+
+    std::set<uint32_t> responder_ids;
+    for (const auto &count : responder_received_counts)
+        responder_ids.insert(count.first);
+    for (const auto &history : responder_history_lengths)
+        responder_ids.insert(history.first);
+
+    for (uint32_t responder_id : responder_ids)
+    {
+        printf("Final UWB responder %u: received=%llu history=%zu out_of_order=%llu duplicates=%llu\n",
+               responder_id,
+               static_cast<unsigned long long>(responder_received_counts[responder_id]),
+               responder_history_lengths[responder_id],
+               static_cast<unsigned long long>(responder_out_of_order_counts[responder_id]),
+               static_cast<unsigned long long>(responder_duplicate_counts[responder_id]));
+    }
+
+    for (const auto &status_count : range_status_counts)
+    {
+        printf("Final UWB range_status %u: received=%llu\n",
+               static_cast<unsigned int>(status_count.first),
+               static_cast<unsigned long long>(status_count.second));
+    }
+    fflush(stdout);
 }
 
 void restart_callback(const std_msgs::BoolConstPtr &restart_msg)
@@ -224,7 +426,12 @@ void restart_callback(const std_msgs::BoolConstPtr &restart_msg)
         while(!imu_buf.empty())
             imu_buf.pop();
         m_buf.unlock();
-        clearUwbBuffer();
+        if (USE_UWB != 0)
+        {
+            clearUwbBuffer();
+            clearUwbHistory();
+            clearUwbStatistics();
+        }
         m_estimator.lock();
         estimator.clearState();
         estimator.setParameter();
@@ -395,14 +602,23 @@ int main(int argc, char **argv)
     ros::Subscriber sub_restart = n.subscribe("/feature_tracker/restart", 2000, restart_callback);
     ros::Subscriber sub_relo_points = n.subscribe("/pose_graph/match_points", 2000, relocalization_callback);
     ros::Subscriber sub_uwb;
+    ros::WallTimer uwb_consumer_timer;
     if (USE_UWB != 0)
     {
         sub_uwb = n.subscribe(UWB_TOPIC, static_cast<uint32_t>(UWB_BUFFER_CAPACITY), uwb_callback);
+        uwb_consumer_timer = n.createWallTimer(ros::WallDuration(0.02), uwb_consumer_timer_callback);
         ROS_INFO("Subscribing to UWB topic '%s' with buffer capacity %d", UWB_TOPIC.c_str(), UWB_BUFFER_CAPACITY);
     }
 
     std::thread measurement_process{process};
     ros::spin();
+
+    if (USE_UWB != 0)
+    {
+        uwb_consumer_timer.stop();
+        consumeUwbMeasurements();
+        logFinalUwbStatistics();
+    }
 
     return 0;
 }
