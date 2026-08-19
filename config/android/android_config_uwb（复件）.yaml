@@ -1,5 +1,5 @@
 %YAML:1.0
-
+#没有uwb的vinsmono配置文件
 #common parameters
 imu_topic: "/imu0"
 image_topic: "/cam0/image_raw"
