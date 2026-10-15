@@ -17,8 +17,11 @@
 #include "factor/projection_factor.h"
 #include "factor/projection_td_factor.h"
 #include "factor/marginalization_factor.h"
+#include "uwb/uwb_range_constraint_experiment.h"
 
 #include <unordered_map>
+#include <cstdint>
+#include <string>
 #include <queue>
 #include <opencv2/core/eigen.hpp>
 
@@ -82,6 +85,66 @@ class Estimator
     Vector3d back_P0, last_P, last_P0;
     std_msgs::Header Headers[(WINDOW_SIZE + 1)];
 
+    struct UwbWritebackPropagationProbe
+    {
+        bool pending = false;
+        bool completed = false;
+        uint64_t generation = 0;
+        ros::Time target_stamp;
+        ros::Time next_image_stamp;
+        int matched_index = -1;
+        Eigen::Vector2d applied_delta_vins = Eigen::Vector2d::Zero();
+        Vector3d position_after_writeback = Vector3d::Zero();
+        Vector3d position_before_optimization = Vector3d::Zero();
+        Vector3d position_after_optimization = Vector3d::Zero();
+        bool has_prior = false;
+        double prior_residual_norm_before = 0.0;
+        double prior_residual_norm_after = 0.0;
+    } uwb_writeback_probe;
+
+    UwbRangeConstraintExperiment uwb_range_constraints;
+    bool uwb_range_ever_used = false;
+    bool uwb_range_requires_reset = false;
+    struct UwbRangeConstraintProbe
+    {
+        struct FactorEvent
+        {
+            uint64_t target_timestamp_ns = 0;
+            uint64_t source_timestamp_ns = 0;
+            uint32_t responder_id = 0;
+            int state_index = -1;
+            std::string disposition;
+            Vector3d position_before = Vector3d::Zero();
+            Vector3d position_after = Vector3d::Zero();
+            double residual_before_m = 0.0;
+            double residual_after_m = 0.0;
+            Vector3d ceres_position_after = Vector3d::Zero();
+            Vector3d lever_map = Vector3d::Zero();
+            Vector3d anchor_map = Vector3d::Zero();
+            double measured_range_m = 0.0;
+            double predicted_range_ceres_m = 0.0;
+            double predicted_range_ps_m = 0.0;
+            double residual_ps_m = 0.0;
+        };
+        bool completed = false;
+        uint64_t generation = 0;
+        uint64_t target_timestamp_ns = 0;
+        uint64_t optimization_timestamp_ns = 0;
+        int matched_state_index = -1;
+        int factor_count = 0;
+        int factors_entering_prior = 0;
+        std::string source_identities;
+        Vector3d position_before = Vector3d::Zero();
+        Vector3d position_after = Vector3d::Zero();
+        double initial_cost = 0.0;
+        double final_cost = 0.0;
+        UwbFrozenMapFrame frozen_frame;
+        Matrix3d rebase_rotation = Matrix3d::Identity();
+        Vector3d rebase_translation = Vector3d::Zero();
+        bool rebase_special_rotation = false;
+        std::vector<FactorEvent> factor_events;
+    } uwb_range_probe;
+
     IntegrationBase *pre_integrations[(WINDOW_SIZE + 1)];
     Vector3d acc_0, gyr_0;
 
@@ -90,6 +153,7 @@ class Estimator
     vector<Vector3d> angular_velocity_buf[(WINDOW_SIZE + 1)];
 
     int frame_count;
+    uint64_t system_reboot_count;
     int sum_of_outlier, sum_of_back, sum_of_front, sum_of_invalid;
 
     FeatureManager f_manager;

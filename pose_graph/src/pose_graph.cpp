@@ -1,6 +1,6 @@
 #include "pose_graph.h"
 
-PoseGraph::PoseGraph()
+PoseGraph::PoseGraph() : optimization_running(true)
 {
     posegraph_visualization = new CameraPoseVisualization(1.0, 0.0, 1.0, 1.0);
     posegraph_visualization->setScale(0.1);
@@ -21,7 +21,10 @@ PoseGraph::PoseGraph()
 
 PoseGraph::~PoseGraph()
 {
-	t_optimization.join();
+	optimization_running.store(false);
+	optimization_condition.notify_all();
+	if (t_optimization.joinable())
+		t_optimization.join();
 }
 
 void PoseGraph::registerPub(ros::NodeHandle &n)
@@ -414,6 +417,8 @@ void PoseGraph::optimize4DoF()
             optimize_buf.pop();
         }
         m_optimize_buf.unlock();
+        if (cur_index == -1 && !optimization_running.load())
+            break;
         if (cur_index != -1)
         {
             printf("optimize pose graph \n");
@@ -573,8 +578,13 @@ void PoseGraph::optimize4DoF()
             updatePath();
         }
 
-        std::chrono::milliseconds dura(2000);
-        std::this_thread::sleep_for(dura);
+        if (optimization_running.load())
+        {
+            std::unique_lock<std::mutex> wait_lock(m_optimization_wait);
+            optimization_condition.wait_for(
+                wait_lock, std::chrono::milliseconds(2000),
+                [this] { return !optimization_running.load(); });
+        }
     }
 }
 

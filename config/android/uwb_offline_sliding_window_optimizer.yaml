@@ -1,0 +1,30 @@
+%YAML:1.0
+
+# Offline-only baseline.  Evaluation truth is intentionally not configured here.
+window_duration_s: 30.0
+window_stride_s: 15.0
+continuity_gap_s: 0.5
+max_source_age_s: 0.24
+
+# First baseline values; these sigmas have not been statistically calibrated.
+sigma_range_m: 1.0
+sigma_prior_x_m: 2.0
+sigma_prior_y_m: 2.0
+sigma_smooth_x_m: 0.5
+sigma_smooth_y_m: 0.5
+
+# 2 m follows the existing P04 held-out validation scale.  It is not a fitted sigma.
+huber_delta_m: 2.0
+max_num_iterations: 50
+function_tolerance: 1.0e-8
+gradient_tolerance: 1.0e-10
+parameter_tolerance: 1.0e-8
+
+# Baseline observability guards.
+min_accepted_ranges_per_window: 30
+min_distinct_responders_per_window: 3
+enable_second_order_smoothing: 0
+
+# Inherited from the existing P04 safety limits.
+max_abs_dp_m: 5.0
+max_adjacent_dp_change_m: 2.0

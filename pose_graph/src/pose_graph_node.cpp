@@ -13,6 +13,9 @@
 #include <mutex>
 #include <queue>
 #include <thread>
+#include <atomic>
+#include <poll.h>
+#include <unistd.h>
 #include <eigen3/Eigen/Dense>
 #include <opencv2/opencv.hpp>
 #include <opencv2/core/eigen.hpp>
@@ -38,6 +41,7 @@ int SKIP_CNT;
 int skip_cnt = 0;
 bool load_flag = 0;
 bool start_flag = 0;
+std::atomic<bool> node_running{true};
 double SKIP_DIS = 0;
 
 int VISUALIZATION_SHIFT_X;
@@ -291,11 +295,17 @@ void extrinsic_callback(const nav_msgs::Odometry::ConstPtr &pose_msg)
     m_process.unlock();
 }
 
+bool hasProcessableMeasurements()
+{
+    std::lock_guard<std::mutex> lock(m_buf);
+    return !image_buf.empty() && !point_buf.empty() && !pose_buf.empty();
+}
+
 void process()
 {
     if (!LOOP_CLOSURE)
         return;
-    while (true)
+    while (node_running.load() || hasProcessableMeasurements())
     {
         sensor_msgs::ImageConstPtr image_msg = NULL;
         sensor_msgs::PointCloudConstPtr point_msg = NULL;
@@ -431,8 +441,17 @@ void command()
 {
     if (!LOOP_CLOSURE)
         return;
-    while(1)
+    while(node_running.load())
     {
+        struct pollfd input;
+        input.fd = STDIN_FILENO;
+        input.events = POLLIN;
+        input.revents = 0;
+        const int poll_result = poll(&input, 1, 50);
+        if (!node_running.load())
+            break;
+        if (poll_result <= 0 || !(input.revents & POLLIN))
+            continue;
         char c = getchar();
         if (c == 's')
         {
@@ -548,6 +567,12 @@ int main(int argc, char **argv)
 
 
     ros::spin();
+
+    node_running.store(false);
+    if (measurement_process.joinable())
+        measurement_process.join();
+    if (keyboard_command_process.joinable())
+        keyboard_command_process.join();
 
     return 0;
 }

@@ -1,12 +1,23 @@
 %YAML:1.0
 
-#common parameters
+#common parameters 当前Estimator配置
 imu_topic: "/imu0"
 image_topic: "/cam0/image_raw"
 output_path: "/media/pc/snivy/data/output/2026_07_24_16_38_14_restore_test/"
-use_uwb: 1
+use_uwb: 0
+use_uwb_internal_correction: 0
+uwb_internal_correction_diagnostic_only: 1
+uwb_internal_correction_writeback: 0
+uwb_internal_writeback_propagation_experiment: 0
+uwb_internal_preview_accept_rate_limit: 0
+uwb_internal_range_factor_experiment: 0
 uwb_topic: "/uwb/range"
 uwb_buffer_capacity: 600
+uwb_time_association_max_age_s: 0.24
+uwb_calib: "uwb_calib.yaml"
+uwb_corrected_odometry_topic: "/vins_estimator/uwb_corrected_odometry"
+uwb_external_correction_diagnostic_only: 1
+uwb_external_correction_start_stamp_s: 0.0
 
 #camera calibration 
 model_type: PINHOLE

@@ -1,0 +1,37 @@
+---
+
+enabled: 1
+vins_odometry_topic: "/vins_estimator/odometry"
+uwb_topic: "/uwb/range"
+external_reset_topic: "/feature_tracker/restart"
+internal_reboot_topic: "/vins_estimator/internal_reboot"
+baseline_odometry_topic: "/vins_estimator/uwb_dynamic_map_baseline_odometry"
+corrected_odometry_topic: "/vins_estimator/uwb_dynamic_map_odometry"
+frame_id: "map"
+child_frame_id: "body"
+subscriber_queue_size: 2000
+initialization_group_ids: [G01, G02, G03, G04, G05, G06, G07]
+evaluation_group_ids: [G08, G09, G10, G11, G12, G13]
+
+anchors_path: "/home/pc/文档/mycode/vins_ws/src/VINS-Mono/evaluate/uwb_map_anchors_2026_07_24.yaml"
+control_points_path: "/home/pc/文档/mycode/vins_ws/src/VINS-Mono/evaluate/uwb_map_stop_control_points_2026_07_24.yaml"
+stops_path: "/media/pc/snivy/data/output/2026_07_24_16_22_28_restore_test/evaluate/updated/no_loop/stop_segments_updated_no_loop.csv"
+output_dir: "/tmp/uwb_dynamic_map_diagnostic_output"
+
+tag_height_m: 0.3
+max_age_s: 0.24
+alpha: 0.75
+
+p04:
+  validation_residual_threshold_m: 2.0
+  max_dp_norm_m: 5.0
+  max_adjacent_dp_change_m: 2.0
+  minimum_support: 3
+
+r02:
+  window_s: 30.0
+  minimum_distinct_combinations: 40
+  minimum_span_m: 5.0
+  max_yaw_step_deg: 0.05
+  max_translation_step_m: 0.03
+  minimum_update_interval_s: 1.0

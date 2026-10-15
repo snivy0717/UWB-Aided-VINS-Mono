@@ -9,3 +9,5 @@ A3_rs.launch
 test/
 test.launch
 .vscode/
+__pycache__/
+*.pyc

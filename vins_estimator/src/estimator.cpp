@@ -1,6 +1,28 @@
 #include "estimator.h"
+#include "factor/uwb_map_range_factor.h"
+#include <algorithm>
+#include <cmath>
+#include <limits>
+#include <set>
 
-Estimator::Estimator(): f_manager{Rs}
+namespace
+{
+double marginalizationResidualNorm(MarginalizationInfo *info,
+                                   const vector<double *> &blocks)
+{
+    if (!info || blocks.empty()) return 0.0;
+    MarginalizationFactor factor(info);
+    vector<const double *> parameter_blocks(blocks.begin(), blocks.end());
+    vector<double> residuals(factor.num_residuals());
+    if (!factor.Evaluate(parameter_blocks.data(), residuals.data(), nullptr))
+        return std::numeric_limits<double>::quiet_NaN();
+    double squared_norm = 0.0;
+    for (double residual : residuals) squared_norm += residual * residual;
+    return std::sqrt(squared_norm);
+}
+}
+
+Estimator::Estimator(): system_reboot_count(0), f_manager{Rs}
 {
     ROS_INFO("init begins");
     clearState();
@@ -21,6 +43,11 @@ void Estimator::setParameter()
 
 void Estimator::clearState()
 {
+    uwb_writeback_probe.pending = false;
+    uwb_range_constraints.reset();
+    uwb_range_ever_used = false;
+    uwb_range_requires_reset = false;
+    uwb_range_probe = UwbRangeConstraintProbe();
     for (int i = 0; i < WINDOW_SIZE + 1; i++)
     {
         Rs[i].setIdentity();
@@ -189,13 +216,14 @@ void Estimator::processImage(const map<int, vector<pair<int, Eigen::Matrix<doubl
         TicToc t_solve;
         solveOdometry();
         ROS_DEBUG("solver costs: %fms", t_solve.toc());
-
+    //VINS内部failure reboot通知源
         if (failureDetection())
         {
             ROS_WARN("failure detection!");
             failure_occur = 1;
             clearState();
             setParameter();
+            system_reboot_count++;
             ROS_WARN("system reboot!");
             return;
         }
@@ -545,13 +573,30 @@ void Estimator::double2vector()
     double y_diff = origin_R0.x() - origin_R00.x();
     //TODO
     Matrix3d rot_diff = Utility::ypr2R(Vector3d(y_diff, 0, 0));
-    if (abs(abs(origin_R0.y()) - 90) < 1.0 || abs(abs(origin_R00.y()) - 90) < 1.0)
+    bool rebase_special_rotation =
+        abs(abs(origin_R0.y()) - 90) < 1.0 || abs(abs(origin_R00.y()) - 90) < 1.0;
+    if (rebase_special_rotation)
     {
         ROS_DEBUG("euler singular point!");
         rot_diff = Rs[0] * Quaterniond(para_Pose[0][6],
                                        para_Pose[0][3],
                                        para_Pose[0][4],
                                        para_Pose[0][5]).toRotationMatrix().transpose();
+    }
+    // Keep the solved frame once a range factor has anchored this generation.
+    // The subsequent vector2double() then linearizes the prior in that same frame.
+    if (UwbRangeConstraintExperiment::keepSolvedGauge(
+            UWB_INTERNAL_RANGE_FACTOR_EXPERIMENT != 0, uwb_range_ever_used,
+            uwb_range_constraints.active(),
+            Vector3d(para_Pose[0][0], para_Pose[0][1], para_Pose[0][2]),
+            rot_diff, origin_P0))
+        rebase_special_rotation = false;
+    if (uwb_range_probe.factor_count > 0)
+    {
+        uwb_range_probe.rebase_rotation = rot_diff;
+        uwb_range_probe.rebase_translation = origin_P0 - rot_diff *
+            Vector3d(para_Pose[0][0], para_Pose[0][1], para_Pose[0][2]);
+        uwb_range_probe.rebase_special_rotation = rebase_special_rotation;
     }
 
     for (int i = 0; i <= WINDOW_SIZE; i++)
@@ -700,6 +745,30 @@ void Estimator::optimization()
     TicToc t_whole, t_prepare;
     vector2double();
 
+    int writeback_observed_index = -1;
+    if (uwb_writeback_probe.pending)
+    {
+        for (int i = 0; i <= WINDOW_SIZE; ++i)
+        {
+            if (Headers[i].stamp == uwb_writeback_probe.target_stamp)
+            {
+                writeback_observed_index = i;
+                break;
+            }
+        }
+        if (writeback_observed_index >= 0)
+        {
+            uwb_writeback_probe.next_image_stamp = Headers[WINDOW_SIZE].stamp;
+            uwb_writeback_probe.matched_index = writeback_observed_index;
+            uwb_writeback_probe.position_before_optimization = Ps[writeback_observed_index];
+            uwb_writeback_probe.has_prior = last_marginalization_info != nullptr;
+            if (uwb_writeback_probe.has_prior)
+                uwb_writeback_probe.prior_residual_norm_before =
+                    marginalizationResidualNorm(last_marginalization_info,
+                                               last_marginalization_parameter_blocks);
+        }
+    }
+
     if (last_marginalization_info)
     {
         // construct new marginlization_factor
@@ -766,6 +835,95 @@ void Estimator::optimization()
     ROS_DEBUG("visual measurement count: %d", f_m_cnt);
     ROS_DEBUG("prepare for ceres: %f", t_prepare.toc());
 
+    struct ActiveUwbFactor
+    {
+        int state_index;
+        UwbRawRangeObservation observation;
+        Eigen::Vector3d lever_map;
+        size_t event_index;
+    };
+    std::vector<ActiveUwbFactor> active_uwb_factors;
+    uwb_range_probe = UwbRangeConstraintProbe();
+    if (UWB_INTERNAL_RANGE_FACTOR_EXPERIMENT != 0 && uwb_range_constraints.active())
+    {
+        const bool prior_contains_second_newest = last_marginalization_info &&
+            std::count(last_marginalization_parameter_blocks.begin(),
+                       last_marginalization_parameter_blocks.end(),
+                       para_Pose[WINDOW_SIZE - 1]);
+        uint64_t state_timestamps[WINDOW_SIZE + 1];
+        for (int i = 0; i <= WINDOW_SIZE; ++i)
+            state_timestamps[i] = Headers[i].stamp.toNSec();
+        for (const auto &observation : uwb_range_constraints.observations())
+        {
+            const int state_index = UwbRangeConstraintExperiment::matchTarget(
+                state_timestamps, WINDOW_SIZE + 1, observation.target_timestamp_ns);
+            if (state_index < 0) continue;
+            uwb_range_probe.generation = uwb_range_constraints.frame().generation;
+            uwb_range_probe.optimization_timestamp_ns = Headers[WINDOW_SIZE].stamp.toNSec();
+            // A non-keyframe is about to replace state 9. Without a coupled prior,
+            // its unary range cannot be carried to any retained state.
+            if (!UwbRangeConstraintExperiment::canCarrySecondNewestFactor(
+                    marginalization_flag == MARGIN_SECOND_NEW &&
+                    state_index == WINDOW_SIZE - 1, prior_contains_second_newest))
+            {
+                ROS_WARN_THROTTLE(5.0, "Skipping UWB factor on dropped state without coupled prior");
+                UwbRangeConstraintProbe::FactorEvent event;
+                event.target_timestamp_ns = observation.target_timestamp_ns;
+                event.source_timestamp_ns = observation.source_timestamp_ns;
+                event.responder_id = observation.responder_id;
+                event.state_index = state_index;
+                event.disposition = "skipped_before_optimization_uncoupled_second_newest";
+                event.position_before = Ps[state_index];
+                event.position_after = Ps[state_index];
+                uwb_range_probe.factor_events.push_back(event);
+                continue;
+            }
+            const auto anchor = UWB_ANCHORS.find(observation.responder_id);
+            if (anchor == UWB_ANCHORS.end()) continue;
+            const auto &frame = uwb_range_constraints.frame();
+            uwb_range_probe.frozen_frame = frame;
+            const Eigen::Vector3d &lever_map = observation.lever_map;
+            UwbRangeConstraintProbe::FactorEvent event;
+            event.target_timestamp_ns = observation.target_timestamp_ns;
+            event.source_timestamp_ns = observation.source_timestamp_ns;
+            event.responder_id = observation.responder_id;
+            event.state_index = state_index;
+            event.disposition = "optimized_retained_in_window";
+            event.position_before = Ps[state_index];
+            event.lever_map = lever_map;
+            event.anchor_map = anchor->second;
+            event.measured_range_m = observation.measured_range_m;
+            UwbMapRangeResidual residual(frame.scale, frame.yaw_rad, frame.translation,
+                                         lever_map, anchor->second, UWB_TAG_HEIGHT_M,
+                                         observation.measured_range_m, 1.0);
+            residual(para_Pose[state_index], &event.residual_before_m);
+            const size_t event_index = uwb_range_probe.factor_events.size();
+            uwb_range_probe.factor_events.push_back(event);
+            problem.AddResidualBlock(
+                makeUwbMapRangeCost(frame.scale, frame.yaw_rad, frame.translation,
+                                    lever_map, anchor->second, UWB_TAG_HEIGHT_M,
+                                    observation.measured_range_m, UWB_RANGE_SIGMA_M),
+                new ceres::HuberLoss(UWB_HUBER_DELTA_M), para_Pose[state_index]);
+            active_uwb_factors.push_back({state_index, observation, lever_map, event_index});
+            if (!uwb_range_probe.source_identities.empty())
+                uwb_range_probe.source_identities += ';';
+            uwb_range_probe.source_identities +=
+                std::to_string(observation.responder_id) + ':' +
+                std::to_string(observation.source_timestamp_ns) + '@' +
+                std::to_string(observation.target_timestamp_ns);
+            if (uwb_range_probe.matched_state_index < 0)
+            {
+                uwb_range_probe.generation = frame.generation;
+                uwb_range_probe.target_timestamp_ns = observation.target_timestamp_ns;
+                uwb_range_probe.matched_state_index = state_index;
+                uwb_range_probe.position_before = Ps[state_index];
+            }
+        }
+        uwb_range_probe.factor_count = static_cast<int>(active_uwb_factors.size());
+        if (!active_uwb_factors.empty()) uwb_range_ever_used = true;
+        uwb_range_probe.optimization_timestamp_ns = Headers[WINDOW_SIZE].stamp.toNSec();
+    }
+
     if(relocalization_info)
     {
         //printf("set relocalization factor! \n");
@@ -816,17 +974,84 @@ void Estimator::optimization()
     TicToc t_solver;
     ceres::Solver::Summary summary;
     ceres::Solve(options, &problem, &summary);
+    if (uwb_range_probe.factor_count > 0)
+    {
+        uwb_range_probe.initial_cost = summary.initial_cost;
+        uwb_range_probe.final_cost = summary.final_cost;
+    }
     //cout << summary.BriefReport() << endl;
     ROS_DEBUG("Iterations : %d", static_cast<int>(summary.iterations.size()));
     ROS_DEBUG("solver costs: %f", t_solver.toc());
 
+    if (writeback_observed_index >= 0 && uwb_writeback_probe.has_prior)
+        uwb_writeback_probe.prior_residual_norm_after =
+            marginalizationResidualNorm(last_marginalization_info,
+                                       last_marginalization_parameter_blocks);
+
+    for (const auto &entry : active_uwb_factors)
+    {
+        auto &event = uwb_range_probe.factor_events[entry.event_index];
+        event.ceres_position_after = Vector3d(para_Pose[entry.state_index][0],
+                                              para_Pose[entry.state_index][1],
+                                              para_Pose[entry.state_index][2]);
+    }
     double2vector();
+    for (const auto &entry : active_uwb_factors)
+    {
+        auto &event = uwb_range_probe.factor_events[entry.event_index];
+        event.position_after = Ps[entry.state_index];
+        const auto anchor = UWB_ANCHORS.find(entry.observation.responder_id);
+        const auto &frame = uwb_range_constraints.frame();
+        UwbMapRangeResidual residual(frame.scale, frame.yaw_rad, frame.translation,
+                                     entry.lever_map, anchor->second, UWB_TAG_HEIGHT_M,
+                                     entry.observation.measured_range_m, UWB_RANGE_SIGMA_M);
+        double normalized_ceres = 0.0;
+        residual(para_Pose[entry.state_index], &normalized_ceres);
+        event.residual_after_m = normalized_ceres * UWB_RANGE_SIGMA_M;
+        event.predicted_range_ceres_m = event.residual_after_m + event.measured_range_m;
+        double rebased_pose[7];
+        std::copy(para_Pose[entry.state_index], para_Pose[entry.state_index] + 7,
+                  rebased_pose);
+        rebased_pose[0] = event.position_after.x();
+        rebased_pose[1] = event.position_after.y();
+        rebased_pose[2] = event.position_after.z();
+        double normalized_ps = 0.0;
+        residual(rebased_pose, &normalized_ps);
+        event.residual_ps_m = normalized_ps * UWB_RANGE_SIGMA_M;
+        event.predicted_range_ps_m = event.residual_ps_m + event.measured_range_m;
+    }
+    if (uwb_range_probe.factor_count > 0)
+    {
+        uwb_range_probe.position_after = Ps[uwb_range_probe.matched_state_index];
+        uwb_range_probe.completed = true;
+    }
+    if (writeback_observed_index >= 0)
+    {
+        uwb_writeback_probe.position_after_optimization = Ps[writeback_observed_index];
+        uwb_writeback_probe.pending = false;
+        uwb_writeback_probe.completed = true;
+    }
 
     TicToc t_whole_marginalization;
     if (marginalization_flag == MARGIN_OLD)
     {
         MarginalizationInfo *marginalization_info = new MarginalizationInfo();
         vector2double();
+
+        for (const auto &entry : active_uwb_factors)
+        {
+            if (entry.state_index != 0) continue;
+            const auto anchor = UWB_ANCHORS.find(entry.observation.responder_id);
+            const auto &frame = uwb_range_constraints.frame();
+            marginalization_info->addResidualBlockInfo(new ResidualBlockInfo(
+                makeUwbMapRangeCost(frame.scale, frame.yaw_rad, frame.translation,
+                                    entry.lever_map, anchor->second, UWB_TAG_HEIGHT_M,
+                                    entry.observation.measured_range_m, UWB_RANGE_SIGMA_M),
+                new ceres::HuberLoss(UWB_HUBER_DELTA_M),
+                vector<double *>{para_Pose[0]}, vector<int>{0}));
+            uwb_range_probe.factors_entering_prior++;
+            uwb_range_probe.factor_events[entry.event_index].disposition = "entered_marginalization_prior_oldest";
+        }
 
         if (last_marginalization_info)
         {
@@ -938,6 +1163,20 @@ void Estimator::optimization()
 
             MarginalizationInfo *marginalization_info = new MarginalizationInfo();
             vector2double();
+            for (const auto &entry : active_uwb_factors)
+            {
+                if (entry.state_index != WINDOW_SIZE - 1) continue;
+                const auto anchor = UWB_ANCHORS.find(entry.observation.responder_id);
+                const auto &frame = uwb_range_constraints.frame();
+                marginalization_info->addResidualBlockInfo(new ResidualBlockInfo(
+                    makeUwbMapRangeCost(frame.scale, frame.yaw_rad, frame.translation,
+                                        entry.lever_map, anchor->second, UWB_TAG_HEIGHT_M,
+                                        entry.observation.measured_range_m, UWB_RANGE_SIGMA_M),
+                    new ceres::HuberLoss(UWB_HUBER_DELTA_M),
+                    vector<double *>{para_Pose[WINDOW_SIZE - 1]}, vector<int>{0}));
+                uwb_range_probe.factors_entering_prior++;
+                uwb_range_probe.factor_events[entry.event_index].disposition = "entered_marginalization_prior_second_newest";
+            }
             if (last_marginalization_info)
             {
                 vector<int> drop_set;
@@ -1097,6 +1336,13 @@ void Estimator::slideWindow()
             slideWindowNew();
         }
     }
+    if (UWB_INTERNAL_RANGE_FACTOR_EXPERIMENT != 0 && uwb_range_constraints.active())
+    {
+        std::set<uint64_t> retained_timestamps;
+        for (int i = 0; i <= WINDOW_SIZE; ++i)
+            retained_timestamps.insert(Headers[i].stamp.toNSec());
+        uwb_range_constraints.keepTargets(retained_timestamps);
+    }
 }
 
 // real marginalization is removed in solve_ceres()
@@ -1144,4 +1390,3 @@ void Estimator::setReloFrame(double _frame_stamp, int _frame_index, vector<Vecto
         }
     }
 }
-

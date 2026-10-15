@@ -1,0 +1,9 @@
+std_msgs/Header header
+uint64 generation
+bool valid
+bool frozen
+float64 scale
+float64 yaw_rad
+float64 translation_x_m
+float64 translation_y_m
+uint64 freeze_timestamp_ns

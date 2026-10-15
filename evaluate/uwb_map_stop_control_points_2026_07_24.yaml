@@ -1,0 +1,58 @@
+coordinate_frame: map
+coordinate_dimension: xy
+point_definition: uwb_tag_antenna_ground_projection
+excluded_segments: [1, 2]
+P_UWB_IMU: [-0.3, 0.0, 0.0]
+
+control_groups:
+  - group_id: G01
+    segment_ids: [3, 4]
+    map_xy_m: [2.0, 3.0]
+
+  - group_id: G02
+    segment_ids: [5, 6, 7, 8]
+    map_xy_m: [5.0, 3.0]
+
+  - group_id: G03
+    segment_ids: [9, 10]
+    map_xy_m: [9.5, 3.0]
+
+  - group_id: G04
+    segment_ids: [11, 12]
+    map_xy_m: [14.01, 3.0]
+
+  - group_id: G05
+    segment_ids: [13, 14, 15, 16]
+    map_xy_m: [23.2, 3.0]
+
+  - group_id: G06
+    segment_ids: [17, 18]
+    map_xy_m: [32.0, 3.0]
+
+  - group_id: G07
+    segment_ids: [19, 20, 21]
+    map_xy_m: [45.373, 6.346]
+
+  - group_id: G08
+    segment_ids: [22, 23, 24]
+    map_xy_m: [45.373, 14.06]
+
+  - group_id: G09
+    segment_ids: [25]
+    map_xy_m: [41.03, 25.975]
+
+  - group_id: G10
+    segment_ids: [26]
+    map_xy_m: [32.0, 25.975]
+
+  - group_id: G11
+    segment_ids: [27]
+    map_xy_m: [5.0, 25.975]
+
+  - group_id: G12
+    segment_ids: [28]
+    map_xy_m: [2.0, 18.04]
+
+  - group_id: G13
+    segment_ids: [29, 30, 31]
+    map_xy_m: [2.0, 3.0]

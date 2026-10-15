@@ -1,0 +1,46 @@
+%YAML:1.0
+
+anchor_frame: "map"
+lever_arm_convention: "body_origin_to_uwb_tag_in_body"
+uwb_time_alignment_mode: "latest_past"
+
+tag_height_m: 0.3
+range_sigma_m: 1.0
+prior_sigma_x_m: 2.0
+prior_sigma_y_m: 2.0
+smooth_sigma_x_m: 0.5
+smooth_sigma_y_m: 0.5
+huber_delta_m: 2.0
+max_abs_dp_m: 5.0
+max_adjacent_dp_change_m: 2.0
+
+P_UWB_IMU:
+  x: -0.3
+  y: 0.0
+  z: 0.0
+
+Anchors:
+  - responder_id: 101
+    x: -0.900
+    y: 25.975
+    z: 1.000
+  - responder_id: 103
+    x: -0.920
+    y: 3.000
+    z: 1.000
+  - responder_id: 104
+    x: 14.010
+    y: 0.090
+    z: 1.000
+  - responder_id: 105
+    x: 32.000
+    y: 5.855
+    z: 1.000
+  - responder_id: 106
+    x: 49.365
+    y: 14.060
+    z: 1.000
+  - responder_id: 107
+    x: 32.000
+    y: 22.660
+    z: 1.000

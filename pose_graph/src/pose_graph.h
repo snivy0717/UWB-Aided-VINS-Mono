@@ -1,6 +1,8 @@
 #pragma once
 
 #include <thread>
+#include <atomic>
+#include <condition_variable>
 #include <mutex>
 #include <opencv2/opencv.hpp>
 #include <opencv2/imgproc/types_c.h>
@@ -71,6 +73,9 @@ private:
 	std::mutex m_path;
 	std::mutex m_drift;
 	std::thread t_optimization;
+	std::atomic<bool> optimization_running;
+	std::condition_variable optimization_condition;
+	std::mutex m_optimization_wait;
 	std::queue<int> optimize_buf;
 
 	int global_index;
